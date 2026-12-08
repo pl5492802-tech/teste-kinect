@@ -25,7 +25,7 @@ jobs:
           key: xsdk-gcc-${{ env.XSDK_COMMIT }}
       - name: Criar compilador (demora na primeira vez)
         if: steps.cache.outputs.cache-hit != 'true'
-        run: PREFIX=/opt/xsdk-gcc WORK=/tmp/work bash /opt/xsdk/tools/toolchain/build.sh
+        run: PREFIX=/opt/xsdk-gcc WORK=/tmp/work /opt/xsdk/tools/toolchain/build.sh
       - name: Compilar
         run: |
           make -C /opt/xsdk -j"$(nproc)" build/libxsdk.a TOOLCHAIN=/opt/xsdk-gcc/bin/powerpc-xsdk-elf-
