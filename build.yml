@@ -1,0 +1,37 @@
+name: Compilar para Xbox 360
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    env:
+      XSDK_COMMIT: 9e6de98f6b5d737bce0fecd2864edae94bdd2637
+    steps:
+      - name: Instalar ferramentas
+        run: |
+          apt-get update
+          apt-get install -y build-essential bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev curl xz-utils patch python3 cmake ninja-build git ca-certificates zstd
+      - uses: actions/checkout@v4
+      - name: Baixar xsdk
+        run: |
+          git init -q /opt/xsdk
+          git -C /opt/xsdk fetch -q --depth 1 https://github.com/xenosworks/xsdk.git "$XSDK_COMMIT"
+          git -C /opt/xsdk checkout -q FETCH_HEAD
+      - name: Cache do compilador
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/xsdk-gcc
+          key: xsdk-gcc-${{ env.XSDK_COMMIT }}
+      - name: Criar compilador (demora na primeira vez)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: PREFIX=/opt/xsdk-gcc WORK=/tmp/work /opt/xsdk/tools/toolchain/build.sh
+      - name: Compilar
+        run: |
+          make -C /opt/xsdk -j"$(nproc)" build/libxsdk.a TOOLCHAIN=/opt/xsdk-gcc/bin/powerpc-xsdk-elf-
+          cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/xsdk/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=/opt/xsdk-gcc
+          cmake --build build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kinect_teste_xex
+          path: build/kinect_teste.xex
