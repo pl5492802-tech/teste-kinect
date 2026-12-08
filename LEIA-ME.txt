@@ -1,0 +1,15 @@
+KINECT TESTE 2 (experimental - nunca testado num console)
+
+Tela: esquerda = camera colorida. Direita = profundidade, sua silhueta em
+verde e o mapeamento (cabeca amarela, maos azul e vermelha).
+Movimentos: mao levantada (esquerda, direita, duas) e braco aberto.
+O mapeamento e uma estimativa propria, nao o esqueleto da Microsoft.
+Sem audio nesta versao.
+
+GITHUB: envie main.c, track.c, track.h, CMakeLists.txt e crie
+.github/workflows/build.yml. Espere em Actions e baixe kinect_teste_xex.
+
+XBOX (RGH/JTAG, TV em 720p): conecte o Kinect, abra o .xex, aperte A.
+Fique a uns 2 metros, bracos afastados do corpo. BACK sai.
+
+SE TRAVAR: desligue pelo botao e mande o kinect_teste.log da pasta do .xex.
