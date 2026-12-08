@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.25)
+project(kinect_teste C)
+add_executable(kinect_teste main.c track.c register.c)
+set_target_properties(kinect_teste PROPERTIES C_STANDARD 17 C_EXTENSIONS ON)
+target_compile_options(kinect_teste PRIVATE -Wall -Wextra)
+xsdk_add_xex(kinect_teste NAME "Kinect Teste")

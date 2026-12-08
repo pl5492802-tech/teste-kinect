@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "register.h"
 #include "track.h"
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
@@ -40,6 +41,13 @@ typedef struct {
 } Request;
 
 static Request setup, depth, color;
+
+// Calibracao lida da camera: codigo 24 = tabela raw -> mm; codigo 14 =
+// registro que alinha a imagem de profundidade com a camera de cor.
+static uint16_t *depth_table; // 8192 entradas, memoria fisica NOCACHE
+static int depth_table_ok;    // 1 somente se o codigo 24 preencheu a tabela
+static Registration reg;
+static int reg_ready;
 
 // O sistema chama isto quando um pedido termina, talvez em nivel de
 // interrupcao: so guarda numeros.
@@ -83,9 +91,14 @@ static void prepare(Request *r, uint32_t code)
 }
 
 // Envia um comando de preparo e espera ate 1 segundo.
-static uint32_t command(uint32_t code)
+// field2/field3 preenchem block[2] e block[3] (usados pelos codigos 14 e 24).
+static uint32_t command_ex(uint32_t code, uint32_t field2, uint32_t field3, bool fields)
 {
 	prepare(&setup, code);
+	if (fields) {
+		setup.block[2] = field2;
+		setup.block[3] = field3;
+	}
 	xsdk_log_write("comando %u...", (unsigned)code); // antes, caso trave
 	uint32_t status = pscam(setup.block);
 	if (status == 0x103) {
@@ -96,6 +109,11 @@ static uint32_t command(uint32_t code)
 	}
 	xsdk_log_write("comando %u: %08X dado %08X", (unsigned)code, (unsigned)status, (unsigned)setup.block[1]);
 	return status;
+}
+
+static uint32_t command(uint32_t code)
+{
+	return command_ex(code, 0, 0, false);
 }
 
 static bool start_camera(void)
@@ -134,14 +152,46 @@ static bool start_camera(void)
 	}
 	const uint32_t s27 = command(27);
 	const uint32_t s13 = command(13);
+	xsdk_log_write("c27 %08X c13 %08X", (unsigned)s27, (unsigned)s13);
 	const uint8_t *version = (const uint8_t *)setup.block + 4;
 	const unsigned major = version[0], minor = version[1];
+
+	// Codigo 24: tabela do proprio sensor (raw 11 bits -> milimetros).
+	// Sem ela a formula aproximada gera distancias erradas e o recorte do
+	// corpo (600..3500 mm) pode pegar fundo ou perder a pessoa.
+	uint32_t s24 = 0;
+	depth_table_ok = 0;
+	depth_table = physical(8192 * sizeof(uint16_t));
+	if (depth_table) {
+		s24 = command_ex(24, (uint32_t)(uintptr_t)depth_table, 8192, true);
+		depth_table_ok = (s24 == 0);
+	} else {
+		say(1, "AVISO: sem memoria para a tabela de profundidade");
+	}
+
 	uint32_t s14 = 0;
 	if (major > 5 || (major == 5 && minor >= 1))
 		s14 = command(14);
+
+	// Codigo 14: calibracao de registro (profundidade -> camera de cor).
+	reg_ready = 0;
+	if (s14 == 0) {
+		RegInfo info;
+		RegZeroPlane zp;
+		for (int i = 0; i < REG_INFO_WORDS; i++)
+			info.w[i] = (int32_t)setup.block[2 + i];
+		const uint8_t *b = (const uint8_t *)setup.block;
+		memcpy(&zp.reference_distance, b + 0x1088, sizeof zp.reference_distance);
+		memcpy(&zp.reference_pixel_size, b + 0x1090, sizeof zp.reference_pixel_size);
+		memcpy(&zp.dcmos_rcmos_distance, b + 0x10A8, sizeof zp.dcmos_rcmos_distance);
+		if (zp.dcmos_rcmos_distance <= 0.0)
+			zp.dcmos_rcmos_distance = 2.4; // libfreenect usa 2.4 cm entre as cameras
+		reg_ready = reg_build(&reg, &info, &zp) == 0;
+	}
+
 	const uint32_t s25 = command(25);
-	snprintf(text, sizeof text, "estado %u  versao %u.%u  c27 %08X c13 %08X c14 %08X c25 %08X", (unsigned)state,
-		major, minor, (unsigned)s27, (unsigned)s13, (unsigned)s14, (unsigned)s25);
+	snprintf(text, sizeof text, "estado %u v%u.%u c24 %08X c14 %08X reg %s c25 %08X", (unsigned)state,
+		major, minor, (unsigned)s24, (unsigned)s14, reg_ready ? "ok" : "sem", (unsigned)s25);
 	say(1, text);
 	return true;
 }
@@ -169,6 +219,15 @@ static uint16_t raw_to_mm[2048];
 static uint16_t small_mm[TW * TH];
 static uint8_t mask[TW * TH];
 static Body body;
+
+// Prefere a tabela real do sensor (codigo 24); cai na formula aproximada.
+static uint16_t raw_mm(uint16_t raw)
+{
+	raw &= 2047;
+	if (depth_table_ok)
+		return depth_table[raw];
+	return raw_to_mm[raw];
+}
 
 static void put(int x, int y, uint32_t argb)
 {
@@ -213,7 +272,7 @@ static void draw_depth(void)
 	const uint16_t *raw = (const uint16_t *)depth.buffer;
 	for (int y = 0; y < TH; y++)
 		for (int x = 0; x < TW; x++)
-			small_mm[y * TW + x] = raw_to_mm[raw[y * 4 * CAM_W + (CAM_W - 1 - x * 4)] & 2047];
+			small_mm[y * TW + x] = raw_mm(raw[y * 4 * CAM_W + (CAM_W - 1 - x * 4)]);
 	track_body(small_mm, mask, &body);
 	for (int y = 0; y < TH; y++)
 		for (int x = 0; x < TW; x++) {
@@ -239,6 +298,49 @@ static void draw_depth(void)
 	dot(640 + body.head.x * 4, body.head.y * 4, 18, 0xFFFFD000);
 	dot(640 + body.left_hand.x * 4, body.left_hand.y * 4, 12, 0xFF00B0FF);
 	dot(640 + body.right_hand.x * 4, body.right_hand.y * 4, 12, 0xFFFF4040);
+}
+
+// Ponto do corpo (coordenadas pequenas, espelhadas, da profundidade) ->
+// coordenada do painel de cor, usando a calibracao do codigo 14.
+static void color_point(Point p, int *out_x, int *out_y)
+{
+	const int raw_x = CAM_W - 1 - (p.x * 4 + 2);
+	const int raw_y = p.y * 4 + 2;
+	const uint16_t mm = small_mm[p.y * TW + p.x];
+	int gx, gy;
+	reg_depth_to_rgb(&reg, raw_x, raw_y, mm, &gx, &gy);
+	*out_x = CAM_W - 1 - gx; // a tela de cor tambem fica espelhada
+	*out_y = gy;
+}
+
+static void bone_color(Point a, Point b)
+{
+	int ax, ay, bx, by;
+	color_point(a, &ax, &ay);
+	color_point(b, &bx, &by);
+	for (int i = 0; i <= 24; i++)
+		dot(ax + (bx - ax) * i / 24, ay + (by - ay) * i / 24, 2, 0xFF60FF60);
+}
+
+static void dot_color(Point p, int radius, uint32_t argb)
+{
+	int x, y;
+	color_point(p, &x, &y);
+	dot(x, y, radius, argb);
+}
+
+// Esqueleto por cima da camera de cor, alinhado pela calibracao da camera.
+static void draw_color_body(void)
+{
+	bone_color(body.head, body.neck);
+	bone_color(body.neck, body.hip);
+	bone_color(body.neck, body.left_hand);
+	bone_color(body.neck, body.right_hand);
+	bone_color(body.hip, body.left_foot);
+	bone_color(body.hip, body.right_foot);
+	dot_color(body.head, 8, 0xFFFFD000);
+	dot_color(body.left_hand, 6, 0xFF00B0FF);
+	dot_color(body.right_hand, 6, 0xFFFF4040);
 }
 
 static const char *movement(void)
@@ -306,6 +408,8 @@ int main(void)
 			if (color.waiting && color.done) {
 				if (color.status == 0) {
 					draw_color();
+					if (body.found && reg_ready)
+						draw_color_body(); // linhas alinhadas sobre a pessoa da camera
 					color.frames++;
 					idle = 0;
 					color.waiting = false;
